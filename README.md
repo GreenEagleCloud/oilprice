@@ -98,11 +98,10 @@ nicht mehr im Repo: kein Teil des MVP, und nichts in `src/` oder `k8s/` hängt d
   wenn das Persistence-Gate erfüllt ist
 * `model_artifact.py` – schreibt `model_features.json` ins Modell-Artefact, damit die Inferenz exakt die trainierten Spalten verwendet
 * `model_contract.py` – eine Quelle für den Ein-/Ausgabevertrag beider Modelle:
-  Feature-Listen, kategoriale Spalten, Level- vs. Delta-Target, chronologischer Split
-  mit Embargo (`chronological_split`, `forward_chronological_split`),
-  Persistence-Baselines, Volatilitäts-Buckets und die Promotion-Gates. Der Vertrag
-  liegt als JSON im Modell-Artefact und wird beim Servieren gegen den Feature-Vektor
-  geprüft
+  Feature-Listen, kategoriale Spalten, Level- vs. Delta-Target, Persistence-Baselines
+  und Volatilitäts-Buckets. Der Vertrag liegt als JSON im Modell-Artefact und wird beim
+  Servieren gegen den Feature-Vektor geprüft
+* `backtest.py` – Bewertung über mehrere Jahre und das Promotion-Gate beider Modelle
 * `inference/hw_app.py` – Flask/Gunicorn-App: zuerst Wochen-Feature Vector aus dem
   Online-Store; bei fehlendem oder futurischem Datum Fallback auf die
   Forward-Feature-View und `oil_price_forward_model`
@@ -129,9 +128,8 @@ nicht mehr im Repo: kein Teil des MVP, und nichts in `src/` oder `k8s/` hängt d
   wenn das Persistence-Gate erfüllt ist
 * `model_artifact.py` – schreibt `model_features.json` ins Modell-Artefact, damit die Inferenz exakt die trainierten Spalten verwendet
 * `model_contract.py` – eine Quelle für den Ein-/Ausgabevertrag beider Modelle:
-  Feature-Listen, kategoriale Spalten, Level- vs. Delta-Target, chronologischer Split
-  mit Embargo (`chronological_split`, `forward_chronological_split`),
-  Persistence-Baselines und das Promotion-Gate. Der Vertrag liegt als JSON im
+  Feature-Listen, kategoriale Spalten, Level- vs. Delta-Target, Persistence-Baselines
+  und der chronologische Split des S3-Übungspfads. Der Vertrag liegt als JSON im
   Modell-Artefact und wird beim Servieren gegen den Feature-Vektor geprüft
 * `inference/hw_app.py` – Flask-App: zuerst wöchentlicher Feature Vector; bei fehlendem/futurischem Datum Fallback auf Forward-Feature-View und `oil_price_forward_model`
 * `rhein_config.py` – Stationen, Quellen, Schwellen und Feature-Listen für die Rhein-Daten
@@ -497,6 +495,24 @@ curl -X POST http://localhost:5000/predict \
 * `model` – `weekly` für vorhandene Feature-Store-Daten, `forward_forecast`
   für zukünftige Zieltermine
 
+### Modellversionen (`GET /models`)
+
+Meldet die geladene und die neueste Version des Vorwärtsmodells sowie den Zeitpunkt der
+letzten Freigabe; der Watchdog liest das. Der Dienst sieht höchstens einmal pro Stunde
+(`MODEL_CHECK_INTERVAL_SECONDS`) in der Registry nach und lädt eine neuere Version ohne
+Neustart. Ist die Registry nicht erreichbar, läuft das geladene Modell weiter.
+
+```json
+{
+  "oil_price_forward_model": {
+    "loaded_version": 76,
+    "latest_version": 76,
+    "latest_created": "2026-12-16T01:01:16+00:00",
+    "error": null
+  }
+}
+```
+
 ### Rhein-Pegel live (`GET /rhein`)
 
 ```bash
@@ -732,25 +748,25 @@ dient nur für lokale Tests und für den Fall, dass S3 nicht erreichbar ist.
   Feature-View-Column – sonst wäre sie ein Label in Feature-Verkleidung.
   Ausgeliefert wird der Level wieder als `current_price` bzw.
   `origin_current_price` plus die vorhergesagte Delta.
-* **Chronologischer Split mit Embargo**: `fv.train_test_split()` mischt und ist
-  deshalb nur die Datenabholung. Aufgeteilt wird über
-  `chronological_split` (weekly, nach `date`) und `forward_chronological_split`
-  (forward, nach `origin_date`): kein Trainingslabel darf in den Testzeitraum
-  ragen, bei Forward-Zeilen mit 90 Tagen Horizont entsprechend weit.
-* **Promotion-Gate**: beide Pipelines bewerten die Level-MSE gegen die
-  Persistence-Baseline ("nächste Woche ist heutiger Preis") auf dem
-  chronologischen Hold-out und registrieren/exportieren nur bei offenem Gate.
-  Wöchentlich gibt es eine strenge und eine kontextuelle Regel: streng bei
-  `skill_vs_persistence < 1.0`; kontextuell bei `skill ≤ 1.05` **und**
-  `skill < 1.0` in den volatile Wochen **und** besser als die
-  Constant-Delta-Baseline. Forward gilt nur die strenge Regel, berichtet nach
-  Horizont-Buckets (1–7 / 8–30 / 31–60 / 61–90 Tage). Exit-Code 2 heisst
-  "blockiert, kein Fehler"; `k8s/training-cronjob.yaml` behandelt 2 bewusst als
-  Policy-Ergebnis, damit ein schwaches Modell nicht ins Registry rutscht und die
-  vorherige Version stehen bleibt.
+* **Bewertung über mehrere Jahre** (`src/backtest.py`): jedes der letzten zehn
+  Kalenderjahre wird einmal vorhergesagt, mit einem Modell, das nur die Zeit davor kennt.
+  Eine Trainingszeile zählt erst, wenn ihr ganzes Label-Fenster vor dem Testjahr endet,
+  bei Forward-Zeilen mit 90 Tagen Horizont also 97 Tage nach dem `origin_date`. Vorher
+  gab es einen einzigen 80/20-Schnitt nach Datum. Der wanderte täglich weiter und lag ab
+  dem 17.12.2026 mitten im Energiepreisschock von 2022: Das Forward-Modell fiel von einem
+  Tag auf den anderen durch, ohne dass sich am Code etwas geändert hatte.
+* **Promotion-Gate** (für beide Modelle gleich): registriert und exportiert wird nur, wenn
+  die Level-MSE über alle Testjahre kleiner ist als die der Persistence-Baseline ("der
+  Preis bleibt gleich", `skill_vs_persistence < 1.0`) **und** das Modell in mehr als der
+  Hälfte der Jahre besser ist. Die zweite Bedingung verhindert, dass ein einziges bewegtes
+  Jahr den Gesamtwert trägt. Der Bericht nach Horizont- und Volatilitäts-Buckets bleibt,
+  entscheidet aber nichts mehr. Exit-Code 2 heisst "blockiert, kein Fehler"; die vorherige
+  Version bleibt dann stehen.
+* **Schlusstraining auf allen Daten**: Ein freigegebenes Modell wird vor dem Registrieren
+  auf allen Zeilen mit Label neu trainiert. Vorher fehlten ihm die jüngsten 20 %.
 * **Treiber-Abdeckung auf dem Hold-out**: ein Treiber wird verworfen, wenn er auf
-  weniger als `MIN_DRIVER_COVERAGE = 50 %` der Hold-out-Tage verfügbar ist.
-  Gemessen wird auf dem Hold-out, nicht über die ganze Historie: die Rhein-Serie
+  weniger als `MIN_DRIVER_COVERAGE = 50 %` der Hold-out-Tage verfügbar ist (Hold-out =
+  alle Tage der Testjahre). Gemessen wird auf dem Hold-out, nicht über die ganze Historie: die Rhein-Serie
   beginnt 2020, die Preisserie 2003, und Kaub (WSV publiziert ~30 Tage) ist genau
   der Fall, den diese Regel ausschliesst – ein Treiber, den das servierte Modell in
   der Bewertungsperiode nie sehen kann, ist kein Treiber, sondern eine meist leere
@@ -778,13 +794,20 @@ Tägliche Kette (Zeiten UTC, alle Jobs mit `activeDeadlineSeconds` und
 | `collect-daily-prices` | `30 8,13,23 * * *` | Preise (`collect_daily_prices.py`) + Markt (`collect_oil_market_prices.py`) → S3 |
 | `collect-rhein` | `35 23 * * *` | Pegel, Fracht und Kaub-Archiv → S3 (drei unabhängige Schritte) |
 | `feature-pipeline` | `0 0 * * *` | `hw_rhein_feature_pipeline` → `hw_oil_market_feature_pipeline` → `hw_feature_pipeline` → `hw_forward_feature_pipeline` |
-| `training-pipeline` | `0 1 * * *` | `hw_training_pipeline` dann `hw_forward_training_pipeline`; Exit 2 = Gate blockiert, kein Job-Fehler |
+| `training-pipeline` | `0 1 * * *` | `hw_forward_training_pipeline`; Exit 2 = Gate blockiert, kein Job-Fehler |
+| `pipeline-watch` | `30 15 * * *` | prüft Job-Erfolge, Datenfrische und Modellfreigaben |
+
+Das Wochenmodell trainiert nicht mehr jede Nacht, weil es das Gate nie bestand. Von Hand:
+`python src/hw_training_pipeline.py`.
 
 Die Manifeste liegen in `k8s/` und werden mit `kubectl` angewendet; die
 Cluster-Infrastruktur (Gateway, MLflow-Server, ObjectStore, ReferenceGrants) liegt
 im separaten Repo `kubernetes/`.
 
-Images im Cluster bauen (Kaniko, kein lokaler Docker-Daemon nötig):
+Images im Cluster bauen (Kaniko, kein lokaler Docker-Daemon nötig). Gebaut wird der Stand
+von `main` auf GitHub. Zum Hochladen braucht es das Secret `ghcr-push` mit einem
+klassischen GitHub-Token, der nur `write:packages` darf; `scripts/set-ghcr-push-token.sh`
+im Repo `flux` legt es verschlüsselt an.
 
 ```bash
 kubectl -n oilprice delete jobs -l purpose=kaniko-build --ignore-not-found
@@ -874,12 +897,14 @@ kubectl -n oilprice create job "collect-rhein-manual-$(date +%Y%m%d%H%M%S)" \
 ```
 
 Ob die Kette wirklich gelaufen ist, prüft der Watchdog
-(`k8s/pipeline-watch-cronjob.yaml`, 15:30 UTC) auf zwei Arten: Er liest
-`lastSuccessfulTime` der drei Pipeline-CronJobs über die Kubernetes-API
+(`k8s/pipeline-watch-cronjob.yaml`, 15:30 UTC) auf drei Arten: Er liest
+`lastSuccessfulTime` der vier Pipeline-CronJobs über die Kubernetes-API
 (Role+RoleBinding, nur `get`/`list` auf CronJobs in `oilprice`) und beendet den
 Job mit Exit 1, wenn ein Lauf älter als `WATCH_MAX_AGE_HOURS` (26h) ist – und
 seit 2026-10-30 prüft er zusätzlich das neueste Datum, das der Frontend unter
-`/api/history` ausliefert, gegen `WATCH_DATA_MAX_AGE_HOURS` (36h). Der
+`/api/history` ausliefert, gegen `WATCH_DATA_MAX_AGE_HOURS` (36h). Als Drittes
+liest er `/models` und schlägt an, wenn seit `WATCH_MODEL_MAX_AGE_HOURS` (72h) kein
+Modell freigegeben wurde oder nicht das neueste läuft. Der
 fehlgeschlagene Job ist das Signal – genau das fehlte 2026-10-25..27, als der
 Collector jede Nacht fiel, die Feature-Pipeline das letzte gute Rohdatum brav
 neu hochlud und das Frontend Preise vor Wochen anzeigte. Der Frische-Check kam
@@ -925,16 +950,20 @@ Training mit den Treibern (registriert eine neue Modellversion inkl.
 kubectl -n oilprice create job "training-manual-$(date +%Y%m%d%H%M%S)" \
   --from=cronjob/training-pipeline
 kubectl -n oilprice logs job/training-manual-<NAME> 2>&1 | tr '\r' '\n' \
-  | grep -E 'X_train|driver features used|Level MSE|rows, MSE|skill|PROMOTION|Registered|weekly_exit'
-# X_train: (6927, 26) | y_train (delta): (6927,)
-# driver features used: 13 (basel_level_cm, ... usd_chf, market_basis_chf_100l, market_basis_chf_100l_mean_7d)
-# Level MSE: ... | skill vs persistence ...
-#   calm    : ... (skill ...)
-#   normal  : ... (skill ...)
-#   volatile: ... (skill ...)
-# Registered 'oil_price_model' (version N) in the Hopsworks Model Registry   <- nur bei offenem Gate
-# weekly_exit=2 forward_exit=0                                               <- Gate blockiert, Job trotzdem ok
+  | grep -E 'driver features used|Level MSE|Skill|skill|PROMOTION|Registered|forward_exit'
+# driver features used: 11 (origin_basel_level_cm, ... origin_usd_chf)
+# Level MSE: ... (MAE ..., R2 ...)
+#   2017:  15695 Zeilen, MSE ..., 'Preis bleibt gleich' ..., Skill ...       <- eine Zeile pro Testjahr
+# Registered 'oil_price_forward_model' (version N) in the Hopsworks Model Registry   <- nur bei offenem Gate
+# forward_exit=2                                                             <- Gate blockiert, Job trotzdem ok
 ```
+
+**Bewertung mit echten Daten (Trockenlauf 2026-12-22, zehn Testjahre 2017–2026):**
+
+| Modell | Skill gesamt | Jahre besser als Persistence | Entscheid |
+| --- | --- | --- | --- |
+| Wochenmodell | 1.605 | 2 von 10 | blockiert |
+| Forward-Modell | 1.394 | 3 von 10 | blockiert |
 
 **Verifizierter Lauf mit `pipelines:2.6` (2026-10-25, Feature View v4):**
 
@@ -1072,7 +1101,7 @@ kubectl -n oilprice logs job/feature-pipeline-<SUFFIX> 2>&1 | tr '\r' '\n' \
 # Feature view 'heizoel24_weekly' v4 ready (25 features)
 
 kubectl -n oilprice logs job/training-pipeline-<SUFFIX> 2>&1 | tr '\r' '\n' \
-  | grep -E 'Level MSE|skill|PROMOTION|Registered|weekly_exit'
+  | grep -E 'Level MSE|skill|PROMOTION|Registered|forward_exit'
 ```
 
 Der Inference-Service stellt denselben Pegel-Snapshot zusätzlich unter `GET
