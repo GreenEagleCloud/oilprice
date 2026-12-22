@@ -212,50 +212,45 @@ def build_model(X_train: pd.DataFrame) -> Pipeline:
     )
 
 
-def evaluate(model: Pipeline, train: pd.DataFrame, test: pd.DataFrame,
-             input_columns: list[str] | None = None) -> dict:
-    """Score the delta model on the price level it will actually be judged on.
+def score_predictions(test: pd.DataFrame, predicted_delta) -> dict:
+    """Score predicted deltas on the price level they will actually be judged on.
 
     The model predicts `target_week_change`. Serving renders a price, so the
     reported metrics reconstruct the level as current_price + predicted_delta and
     compare it against persistence. Reporting delta-MSE alone would hide that the
     model is worse than 'tomorrow is today'.
     """
-    cols = input_columns or MODEL_INPUTS
-    predicted_delta = model.predict(test[cols])
     truth_level = test[LEVEL_TARGET].to_numpy(dtype="float64")
     level_pred = test["current_price"].to_numpy(dtype="float64") + predicted_delta
 
     level_mse = float(mean_squared_error(truth_level, level_pred))
-    level_r2 = float(r2_score(truth_level, level_pred))
-    delta_mse = float(mean_squared_error(test[DELTA_TARGET], predicted_delta))
-    delta_r2 = float(r2_score(test[DELTA_TARGET], predicted_delta))
-
     baselines = persistence_baselines(test, LEVEL_TARGET)
     reference = baselines.get("current_price", float("nan"))
-    skill = level_mse / reference if reference else float("inf")
-
-    # The single skill number is the average over weeks that moved and weeks
-    # that did not. Bucketing the same hold-out shows which of the two the model
-    # is actually failing on - see model_contract.volatility_buckets.
-    buckets = volatility_buckets(test, level_pred)
-
-    # Train-side sanity: the model must at least fit the window it was trained on.
-    train_delta = model.predict(train[cols])
-    train_level = train["current_price"].to_numpy(dtype="float64") + train_delta
-    train_level_mse = float(mean_squared_error(train[LEVEL_TARGET], train_level))
 
     return {
         "level_mse": level_mse,
-        "level_r2": level_r2,
-        "delta_mse": delta_mse,
-        "delta_r2": delta_r2,
-        "train_level_mse": train_level_mse,
+        "level_r2": float(r2_score(truth_level, level_pred)),
+        "delta_mse": float(mean_squared_error(test[DELTA_TARGET], predicted_delta)),
+        "delta_r2": float(r2_score(test[DELTA_TARGET], predicted_delta)),
         "baselines": baselines,
-        "skill_vs_persistence": skill,
-        "buckets": buckets,
+        "skill_vs_persistence": level_mse / reference if reference else float("inf"),
+        # The single skill number is the average over weeks that moved and weeks
+        # that did not. Bucketing the same rows shows which of the two the model
+        # is actually failing on - see model_contract.volatility_buckets.
+        "buckets": volatility_buckets(test, level_pred),
     }
 
+
+def evaluate(model: Pipeline, train: pd.DataFrame, test: pd.DataFrame,
+             input_columns: list[str] | None = None) -> dict:
+    """Score a fitted delta model on a hold-out."""
+    cols = input_columns or MODEL_INPUTS
+    metrics = score_predictions(test, model.predict(test[cols]))
+
+    # Train-side sanity: the model must at least fit the window it was trained on.
+    train_level = train["current_price"].to_numpy(dtype="float64") + model.predict(train[cols])
+    metrics["train_level_mse"] = float(mean_squared_error(train[LEVEL_TARGET], train_level))
+    return metrics
 
 
 def save_model_to_s3(model: Pipeline, s3_options: dict) -> None:

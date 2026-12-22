@@ -24,9 +24,13 @@ every horizon and `forecast_horizon_days` becomes the feature that says how far
 the drift may reach. This is the decision the weekly pipeline already made with
 `target_week_change`; the forward model had not been moved over yet.
 
-Rows are keyed by (target_date, origin_date, forecast_horizon_days), so the split
-is chronological over `origin_date` with an embargo of
-forecast_horizon_days + 7 - see src/model_contract.forward_chronological_split.
+Bewertung, Freigabe und Schlusstraining
+---------------------------------------
+Jedes der letzten zehn Kalenderjahre wird einmal vorhergesagt, mit einem Modell, das nur
+die Zeit davor kennt (src/backtest.py). Aufgeteilt wird nach `origin_date`; eine
+Trainingszeile zählt erst, wenn ihr Label-Fenster (forecast_horizon_days + 7 Tage) vor dem
+Testjahr endet. Besteht das Modell, wird es auf ALLEN Zeilen mit Label neu trainiert und
+erst dann registriert. Vorher blieb das jüngste Fünftel der Daten ungenutzt.
 """
 
 import json
@@ -46,6 +50,14 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import OneHotEncoder
 
+from backtest import (
+    log_to_mlflow,
+    promotion_gate,
+    report,
+    run_backtest,
+    summary,
+    yearly_folds,
+)
 from hw_config import (
     FORWARD_FEATURE_VIEW_NAME,
     FORWARD_FEATURE_VIEW_VERSION,
@@ -68,14 +80,13 @@ from hw_config import (
 )
 from model_artifact import CONTRACT_VERSION, write_model_features
 from model_contract import (
+    FORWARD_CATEGORICAL_FEATURES,
     FORWARD_DELTA_TARGET,
     FORWARD_LEVEL_TARGET,
     FORWARD_MAX_HORIZON_DAYS,
     FORWARD_ORIGIN_PRICE,
-    MAX_SKILL_VS_PERSISTENCE,
     TARGET_HORIZON_DAYS,
     ContractError,
-    forward_chronological_split,
     forward_contract,
     forward_persistence_baselines,
     validate_features,
@@ -158,10 +169,36 @@ def build_forward_model(features: list[str], categorical: tuple[str, ...] = ("ta
     )
 
 
-def evaluate_forward_model(
-    model, train: pd.DataFrame, test: pd.DataFrame, input_columns: list[str]
-) -> dict:
-    """Score the delta model on the price level the app will be judged on.
+def forward_label_end(frame: pd.DataFrame) -> pd.Series:
+    """Letzter Tag des Label-Fensters: origin_date + Horizont + 7 Tage."""
+    return (
+        pd.to_datetime(frame["origin_date"])
+        + pd.to_timedelta(frame["forecast_horizon_days"].astype("int64"), unit="D")
+        + pd.Timedelta(days=TARGET_HORIZON_DAYS)
+    )
+
+
+def backtest_forward_model(
+    frame: pd.DataFrame, features: list[str], categorical: tuple[str, ...]
+):
+    """Bewertet das Modell über mehrere Testjahre, siehe src/backtest.py."""
+
+    def fit_predict(train: pd.DataFrame, test: pd.DataFrame):
+        model = build_forward_model(features, categorical)
+        model.fit(train[features], train[FORWARD_DELTA_TARGET])
+        return model.predict(test[features])
+
+    return run_backtest(
+        frame,
+        yearly_folds(frame["origin_date"], forward_label_end(frame)),
+        fit_predict,
+        level_target=FORWARD_LEVEL_TARGET,
+        price_col=FORWARD_ORIGIN_PRICE,
+    )
+
+
+def score_forward_predictions(test: pd.DataFrame, predicted_delta) -> dict:
+    """Score predicted deltas on the price level the app will be judged on.
 
     The model outputs `forward_target_week_change`; a forecast is only useful as a
     price, so every headline metric reconstructs
@@ -169,25 +206,9 @@ def evaluate_forward_model(
     Reporting delta-MSE alone would hide that the model is worse than "the price
     stays where it is".
     """
-    predicted_delta = model.predict(test[input_columns])
     origin = test[FORWARD_ORIGIN_PRICE].to_numpy(dtype="float64")
     truth_level = test[FORWARD_LEVEL_TARGET].to_numpy(dtype="float64")
     level_pred = origin + predicted_delta
-
-    level_mse = float(mean_squared_error(truth_level, level_pred))
-    level_mae = float(mean_absolute_error(truth_level, level_pred))
-    level_r2 = float(r2_score(truth_level, level_pred))
-    delta_mse = float(mean_squared_error(test[FORWARD_DELTA_TARGET], predicted_delta))
-    delta_r2 = float(r2_score(test[FORWARD_DELTA_TARGET], predicted_delta))
-
-    baselines = forward_persistence_baselines(test)
-    reference = baselines.get(FORWARD_ORIGIN_PRICE, float("nan"))
-    skill = level_mse / reference if reference else float("inf")
-
-    # Train-side sanity: the forest must at least fit the window it was trained on.
-    train_delta = model.predict(train[input_columns])
-    train_level = train[FORWARD_ORIGIN_PRICE].to_numpy(dtype="float64") + train_delta
-    train_level_mse = float(mean_squared_error(train[FORWARD_LEVEL_TARGET], train_level))
 
     horizons = test["forecast_horizon_days"].to_numpy(dtype="int64")
     by_horizon = {}
@@ -195,29 +216,24 @@ def evaluate_forward_model(
         mask = (horizons >= low) & (horizons <= high)
         if not mask.any():
             continue
-        key = f"{low}_{high}d"
-        by_horizon[key] = {
+        level_mse = float(mean_squared_error(truth_level[mask], level_pred[mask]))
+        baseline_mse = float(mean_squared_error(truth_level[mask], origin[mask]))
+        by_horizon[f"{low}_{high}d"] = {
             "rows": int(mask.sum()),
-            "level_mse": float(mean_squared_error(truth_level[mask], level_pred[mask])),
-            "baseline_mse": float(mean_squared_error(truth_level[mask], origin[mask])),
+            "level_mse": level_mse,
+            "baseline_mse": baseline_mse,
+            "skill_vs_persistence": level_mse / baseline_mse if baseline_mse else float("inf"),
         }
-        base = by_horizon[key]["baseline_mse"]
-        by_horizon[key]["skill_vs_persistence"] = (
-            by_horizon[key]["level_mse"] / base if base else float("inf")
-        )
 
     return {
-        "level_mse": level_mse,
-        "level_mae": level_mae,
-        "level_r2": level_r2,
-        "delta_mse": delta_mse,
-        "delta_r2": delta_r2,
-        "train_level_mse": train_level_mse,
-        "baselines": baselines,
-        "skill_vs_persistence": skill,
+        "level_mse": float(mean_squared_error(truth_level, level_pred)),
+        "level_mae": float(mean_absolute_error(truth_level, level_pred)),
+        "level_r2": float(r2_score(truth_level, level_pred)),
+        "delta_mse": float(mean_squared_error(test[FORWARD_DELTA_TARGET], predicted_delta)),
+        "delta_r2": float(r2_score(test[FORWARD_DELTA_TARGET], predicted_delta)),
+        "baselines": forward_persistence_baselines(test),
         "by_horizon": by_horizon,
     }
-
 
 
 def register_forward_model(project, model, metrics: dict, features: list, contract) -> Model:
@@ -249,6 +265,7 @@ def register_forward_model(project, model, metrics: dict, features: list, contra
                 "level_mse": float(metrics["level_mse"]),
                 "delta_mse": float(metrics["delta_mse"]),
                 "skill_vs_persistence": float(metrics["skill_vs_persistence"]),
+                "backtest_years_better": float(metrics["years_better"]),
             },
             model_registry_id=registry.model_registry_id,
         )
@@ -296,7 +313,7 @@ def main() -> int:
         # fv.train_test_split() shuffles. In a forward view that is wrong twice
         # over: every horizon of one origin_date carries the SAME feature values,
         # and a 90-day training row carries a label three months past its origin.
-        # Both halves are recombined and re-split chronologically over origin_date.
+        # Der Aufruf holt darum nur die Daten; aufgeteilt wird in src/backtest.py.
         X_split_train, X_split_test, y_split_train, y_split_test = fv.train_test_split(
             test_size=TEST_SIZE
         )
@@ -342,88 +359,62 @@ def main() -> int:
         frame, dropped = _drop_unlabeled(frame)
         print(f"forward rows with a label: {len(frame)} (dropped {dropped} without a label)")
 
-        train, test, audit = forward_chronological_split(
-            frame,
-            test_size=TEST_SIZE,
-            horizon_days=TARGET_HORIZON_DAYS,
-            max_forecast_horizon_days=int(frame["forecast_horizon_days"].max()),
-        )
-        X_train, y_train = train[model_features], train[FORWARD_DELTA_TARGET]
-        X_test = test[model_features]
-
-        contract = forward_contract(
-            model_features,
-            driver_features=driver_features,
-            n_estimators=FORWARD_N_ESTIMATORS,
-            max_forecast_horizon_days=audit["max_forecast_horizon_days"],
-        )
-        validate_features(X_train, contract)
-        validate_features(X_test, contract)
-
-        print(
-            f"train {audit['train_rows']} rows {audit['train_start_date']} .. "
-            f"{audit['train_end_date']} (labels reach {audit['train_label_end_date']}) | "
-            f"test {audit['test_rows']} rows {audit['test_start_date']} .. "
-            f"{audit['test_end_date']} | embargo {audit['embargo_days']}d, "
-            f"{audit['dropped_by_embargo']} rows dropped"
-        )
+        validate_features(frame[model_features], forward_contract(model_features))
+        result = backtest_forward_model(frame, model_features, FORWARD_CATEGORICAL_FEATURES)
+        metrics = score_forward_predictions(result.test, result.predicted_delta)
+        metrics["skill_vs_persistence"] = result.skill
+        metrics["years_better"] = result.years_better
+        gate_ok, reason = promotion_gate(result)
 
         tracking_uri = os.environ.get("MLFLOW_TRACKING_URI") or MLFLOW_TRACKING_URI_DEFAULT
         mlflow.set_tracking_uri(tracking_uri)
         mlflow.set_experiment(MLFLOW_EXPERIMENT)
-        # Autolog must be active BEFORE model.fit(): it logs the model exactly once
-        # (name "model") together with the training metrics.
-        mlflow.autolog()
 
-        model = build_forward_model(model_features, contract.categorical_features)
+        model = None
         with mlflow.start_run():
-            model.fit(X_train, y_train)
-            metrics = evaluate_forward_model(model, train, test, input_columns=model_features)
-
-            for key, value in audit.items():
-                mlflow.log_param(key, value)
-            mlflow.log_param("model_type", "Pipeline(ColumnTransformer + RandomForestRegressor)")
-            mlflow.log_param("model_variant", "forward_forecast")
-            mlflow.log_param("target", FORWARD_DELTA_TARGET)
-            mlflow.log_param("level_target", FORWARD_LEVEL_TARGET)
-            mlflow.log_param("n_estimators", FORWARD_N_ESTIMATORS)
-            mlflow.log_param("max_depth", FORWARD_MAX_DEPTH)
-            mlflow.log_param("min_samples_leaf", FORWARD_MIN_SAMPLES_LEAF)
-            mlflow.log_param("max_features", FORWARD_MAX_FEATURES)
-            mlflow.log_param("test_size", TEST_SIZE)
-            mlflow.log_param("random_state", RANDOM_STATE)
-            mlflow.log_param(
-                "data_source",
-                f"hopsworks feature view {FORWARD_FEATURE_VIEW_NAME} "
-                f"v{FORWARD_FEATURE_VIEW_VERSION}",
+            mlflow.log_params(
+                {
+                    "model_type": "Pipeline(ColumnTransformer + RandomForestRegressor)",
+                    "model_variant": "forward_forecast",
+                    "target": FORWARD_DELTA_TARGET,
+                    "level_target": FORWARD_LEVEL_TARGET,
+                    "n_estimators": FORWARD_N_ESTIMATORS,
+                    "max_depth": FORWARD_MAX_DEPTH,
+                    "min_samples_leaf": FORWARD_MIN_SAMPLES_LEAF,
+                    "max_features": FORWARD_MAX_FEATURES,
+                    "random_state": RANDOM_STATE,
+                    "data_source": (
+                        f"hopsworks feature view {FORWARD_FEATURE_VIEW_NAME} "
+                        f"v{FORWARD_FEATURE_VIEW_VERSION}"
+                    ),
+                    "n_features": len(model_features),
+                    "driver_features": ",".join(driver_features) or "none",
+                    "labeled_rows": len(frame),
+                    "last_origin_date": str(pd.to_datetime(frame["origin_date"]).max().date()),
+                }
             )
-            mlflow.log_param("n_features", len(model_features))
-            mlflow.log_param("driver_features", ",".join(driver_features) or "none")
-
-            mlflow.log_metric("level_mse", metrics["level_mse"])
-            mlflow.log_metric("level_mae", metrics["level_mae"])
-            mlflow.log_metric("level_r2", metrics["level_r2"])
-            mlflow.log_metric("delta_mse", metrics["delta_mse"])
-            mlflow.log_metric("delta_r2", metrics["delta_r2"])
-            mlflow.log_metric("train_level_mse", metrics["train_level_mse"])
+            for key in ("level_mse", "level_mae", "level_r2", "delta_mse", "delta_r2"):
+                mlflow.log_metric(key, metrics[key])
             for name, value in metrics["baselines"].items():
                 mlflow.log_metric(f"baseline_level_mse_{name}", value)
             for key, values in metrics["by_horizon"].items():
                 mlflow.log_metric(f"level_mse_{key}", values["level_mse"])
                 mlflow.log_metric(f"baseline_mse_{key}", values["baseline_mse"])
                 mlflow.log_metric(f"skill_{key}", values["skill_vs_persistence"])
-            mlflow.log_metric("skill_vs_persistence", metrics["skill_vs_persistence"])
-            gate_ok = metrics["skill_vs_persistence"] < MAX_SKILL_VS_PERSISTENCE
-            mlflow.log_metric("promotion_gate", 1 if gate_ok else 0)
+            log_to_mlflow(result, gate_ok)
+
+            if gate_ok:
+                # Autolog erst hier: So protokolliert MLflow genau das Modell, das auch
+                # registriert wird, und nicht jedes Zwischenmodell der Bewertung.
+                mlflow.autolog()
+                model = build_forward_model(model_features, FORWARD_CATEGORICAL_FEATURES)
+                model.fit(frame[model_features], frame[FORWARD_DELTA_TARGET])
 
         print(
             f"Level MSE: {metrics['level_mse']:.2f} (MAE {metrics['level_mae']:.2f}, "
-            f"R2 {metrics['level_r2']:.3f}) | delta MSE: {metrics['delta_mse']:.2f}"
+            f"R2 {metrics['level_r2']:.3f})"
         )
-        print(
-            f"Skill vs persistence: {metrics['skill_vs_persistence']:.3f} "
-            f"(< {MAX_SKILL_VS_PERSISTENCE} required)"
-        )
+        print(report(result))
         for key, values in metrics["by_horizon"].items():
             print(
                 f"  {key}: {values['rows']} rows, MSE {values['level_mse']:.2f} vs "
@@ -436,12 +427,20 @@ def main() -> int:
         # keeps serving the previous version instead of a worse one.
         if not gate_ok:
             print(
-                "PROMOTION BLOCKED: the forward model is not better than persistence "
-                "on the chronological hold-out; registry and S3 export skipped.",
+                f"PROMOTION BLOCKED: {reason}; nichts registriert, kein S3-Export.",
                 file=sys.stderr,
             )
             return 2
+        print(f"Freigegeben: {reason}. Neu trainiert auf allen {len(frame)} Zeilen.")
 
+        contract = forward_contract(
+            model_features,
+            driver_features=driver_features,
+            n_estimators=FORWARD_N_ESTIMATORS,
+            max_forecast_horizon_days=int(frame["forecast_horizon_days"].max()),
+            trained_until=str(pd.to_datetime(frame["origin_date"]).max().date()),
+            backtest=summary(result),
+        )
         registered = register_forward_model(project, model, metrics, model_features, contract)
         print(
             f"Registered '{FORWARD_MODEL_NAME}' (version {registered.version}) in the "

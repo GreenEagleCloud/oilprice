@@ -8,9 +8,11 @@ Why this module exists
 A joblib pickle carries the fitted encoders but nothing about *how* the frame was
 built: which columns are required, which are categorical, what the target means,
 and how far ahead it looks. Those facts lived in three places (notebook 04,
-hw_config.py, hw_app.py) and drifted. This module pins them, and
-`chronological_split` puts the embargo rule in exactly one place so no caller can
-reintroduce the overlap between a training label window and a test feature window.
+hw_config.py, hw_app.py) and drifted. This module pins them.
+
+Aufteilung in Training und Test: Die beiden Hopsworks-Pipelines bewerten über mehrere
+Jahre (src/backtest.py). `chronological_split` benutzt nur noch der S3-Übungspfad
+(src/training_pipeline.py).
 
 Forward contract
 ----------------
@@ -21,8 +23,6 @@ It is trained on the same kind of stationary quantity as the weekly model: the
 change relative to the price known at the origin date, not the absolute level.
 RandomForest cannot extrapolate a level, and a level-trained forward model loses
 to the baseline "the price at the origin date is still the price 90 days later".
-`forward_chronological_split` and `forward_persistence_baselines` apply the same
-leak and gate rules to that row layout.
 """
 
 from __future__ import annotations
@@ -72,12 +72,8 @@ FORWARD_DELTA_TARGET = "forward_target_week_change"
 FORWARD_ORIGIN_PRICE = "origin_current_price"
 FORWARD_CATEGORICAL_FEATURES = ("target_season",)
 # Longest forecast horizon the forward feature view materialises
-# (hw_config.FORWARD_HORIZONS). The split embargo needs it: a training row with a
-# 90-day horizon carries a label 90 + 7 days past its origin date.
+# (hw_config.FORWARD_HORIZONS).
 FORWARD_MAX_HORIZON_DAYS = 90
-# Origins, not rows, are the unit of the forward split: one origin date contributes
-# one row per horizon, so a row-wise cut would put the same origin on both sides.
-MIN_TRAIN_ORIGINS = 40
 
 
 class ContractError(ValueError):
@@ -281,15 +277,8 @@ def persistence_baselines(test: pd.DataFrame, level_target: str = LEVEL_TARGET) 
 # over the whole hold-out the two cancel out, which is why a single skill number
 # can report a genuinely useful model as a failure - and why the forward pipeline
 # already reports its skill per horizon bucket instead of as one number.
+# Die Klassen dienen nur dem Bericht; freigegeben wird nach src/backtest.promotion_gate.
 VOLATILITY_BUCKETS = ("calm", "normal", "volatile")
-
-# How far above persistence a model may still be promoted, provided it is
-# strictly better than persistence where the market actually moves and better
-# than the constant-delta baseline overall. A weekly model that hovers at ~1.04
-# is not "almost good enough" in a random-walk week; it is a model whose signal
-# lives in the moving weeks, and that is what this tolerance recognises - with
-# the strict rule still recorded next to it in MLflow.
-MAX_SKILL_VS_PERSISTENCE_TOLERANCE = 1.05
 
 
 def volatility_buckets(
@@ -346,102 +335,8 @@ def volatility_buckets(
 
 
 # --------------------------------------------------------------------------
-# Forward (multi-horizon) splitting and baselines
+# Forward (multi-horizon) baselines
 # --------------------------------------------------------------------------
-def forward_chronological_split(
-    frame: pd.DataFrame,
-    test_size: float,
-    horizon_days: int = TARGET_HORIZON_DAYS,
-    max_forecast_horizon_days: int = FORWARD_MAX_HORIZON_DAYS,
-    origin_col: str = "origin_date",
-    horizon_col: str = "forecast_horizon_days",
-    min_test_rows: int = MIN_TEST_ROWS,
-) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
-    """Split the forward frame by *origin date* and embargo the boundary.
-
-    A forward row (origin o, horizon h) labels the week after o + h, so its label
-    window ends at o + h + horizon_days. All horizons of one origin share the same
-    feature values, which is why the cut is made between origin dates and not
-    between rows: a row-wise cut would put the same origin - and therefore the
-    same information - on both sides.
-
-    The embargo then drops every training row whose label window reaches the first
-    test origin date. With a 90-day horizon that is a wide band; it is the price of
-    a leak-free multi-horizon evaluation.
-
-    Returns (train, test, audit).
-    """
-    for col in (origin_col, horizon_col):
-        if col not in frame.columns:
-            raise ContractError(f"'{col}' is required for a forward chronological split")
-    if not 0.0 < test_size < 1.0:
-        raise ContractError(f"test_size must be in (0, 1), got {test_size}")
-    if horizon_days < 0 or max_forecast_horizon_days < 0:
-        raise ContractError(
-            f"horizon_days and max_forecast_horizon_days must be >= 0, got "
-            f"{horizon_days} / {max_forecast_horizon_days}"
-        )
-
-    frame = frame.sort_values([origin_col, horizon_col]).reset_index(drop=True)
-    origins = pd.to_datetime(frame[origin_col])
-    unique_origins = pd.DatetimeIndex(sorted(origins.unique()))
-
-    cut = int(len(unique_origins) * (1.0 - test_size))
-    if cut < MIN_TRAIN_ORIGINS:
-        raise ContractError(
-            f"train side too small after split: {cut} origins < {MIN_TRAIN_ORIGINS}"
-        )
-    if len(unique_origins) - cut < 1:
-        raise ContractError("split leaves no origin dates on the test side")
-
-    test_start = pd.Timestamp(unique_origins[cut])
-    train_mask = origins < test_start
-    test_mask = origins >= test_start
-
-    # A training row is only usable if its whole label window closes before the
-    # first test origin date.
-    label_end = (
-        origins
-        + pd.to_timedelta(frame[horizon_col].astype("int64"), unit="D")
-        + pd.Timedelta(days=horizon_days)
-    )
-    leak_mask = train_mask & (label_end >= test_start)
-    kept_train = train_mask & ~leak_mask
-
-    train = frame.loc[kept_train]
-    test = frame.loc[test_mask]
-
-    if len(train) < MIN_TRAIN_ROWS:
-        raise ContractError(
-            f"train side too small after the embargo: {len(train)} rows < {MIN_TRAIN_ROWS}"
-        )
-    if len(test) < min_test_rows:
-        raise ContractError(f"test side too small: {len(test)} rows < {min_test_rows}")
-
-    audit = {
-        "train_rows": int(len(train)),
-        "test_rows": int(len(test)),
-        "dropped_by_embargo": int(train_mask.sum()) - len(train),
-        "train_origins": int(train_mask.sum()),
-        "test_origins": int(test_mask.sum()),
-        "train_start_date": str(origins.min().date()),
-        "train_end_date": str(origins[train_mask].max().date()),
-        "train_label_end_date": str(label_end[kept_train].max().date()),
-        "test_start_date": str(test_start.date()),
-        "test_end_date": str(origins.max().date()),
-        "embargo_days": int(horizon_days + max_forecast_horizon_days),
-        "horizon_days": int(horizon_days),
-        "max_forecast_horizon_days": int(max_forecast_horizon_days),
-    }
-
-    # Hard invariant: no training label window may touch a test feature row.
-    if pd.Timestamp(audit["train_label_end_date"]) >= pd.Timestamp(audit["test_start_date"]):
-        raise ContractError(
-            f"split leaks: train labels reach {audit['train_label_end_date']} but "
-            f"test features start {audit['test_start_date']}"
-        )
-    return train, test, audit
-
 def forward_persistence_baselines(
     test: pd.DataFrame,
     level_target: str = FORWARD_LEVEL_TARGET,
