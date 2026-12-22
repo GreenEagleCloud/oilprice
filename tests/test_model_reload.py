@@ -32,11 +32,14 @@ class FakeRegistry:
         self.downloads = []
         self.down = False
 
-    def get_models(self, name):
+    # get_models() fehlt mit Absicht: Alle Versionen aufzulisten dauert länger, als
+    # gunicorn eine Anfrage laufen lässt.
+    def get_best_model(self, name, metric, direction):
+        assert (metric, direction) == ("version", "max")
         self.queries += 1
         if self.down:
             raise ConnectionError("Registry nicht erreichbar")
-        return [self._model(name, v) for v in self.versions]
+        return self._model(name, max(self.versions)) if self.versions else None
 
     def _model(self, name, version):
         def download(local_path):
@@ -133,7 +136,8 @@ def test_a_broken_download_keeps_the_loaded_model_and_shows_the_gap(app):
     assert status.error
 
 
-def test_a_model_from_s3_is_replaced_once_the_registry_is_back(app, monkeypatch):
+@pytest.mark.parametrize("outage", [True, False], ids=["gestört", "leer"])
+def test_a_model_from_s3_is_replaced_once_the_registry_has_one(app, monkeypatch, outage):
     import io
 
     import boto3
@@ -147,10 +151,12 @@ def test_a_model_from_s3_is_replaced_once_the_registry_is_back(app, monkeypatch)
         return {"Body": io.BytesIO(body.getvalue())}
 
     monkeypatch.setattr(boto3, "client", lambda *_: SimpleNamespace(get_object=get_object))
-    app.registry.down = True
+    app.registry.down = outage
+    app.registry.versions = []
     assert app.load() == "Modell aus S3"
     assert hw_app._registry_status[app.name].loaded_version is None
     app.registry.down = False
+    app.registry.versions = [57]
     _later(app)
     assert app.load() == "Modell 57"
 

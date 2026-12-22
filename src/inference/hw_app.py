@@ -137,11 +137,12 @@ def _newer_registry_model(name: str, file_name: str):
     status = _registry_status[name]
     status.checked_at = time.monotonic()
     try:
-        models = _get_registry().get_models(name)
-        if not models:
+        # Nur die neueste Version holen (0.7 s). get_models() listet alle auf und brauchte
+        # am 22.12.2026 mit 75 Versionen 31 bis 34 s; gunicorn bricht nach 30 s ab.
+        latest = _get_registry().get_best_model(name, "version", "max")
+        if latest is None:
             status.error = None
             return None
-        latest = max(models, key=lambda m: m.version)
         status.latest_version = int(latest.version)
         status.latest_created = _iso_time(latest.created)
         if status.loaded_version == status.latest_version:
