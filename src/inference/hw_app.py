@@ -14,7 +14,8 @@ POST /predict
    feature view `heizoel24_weekly`.
 3. Model: loaded from the Hopsworks Model Registry (latest version of
    `oil_price_model`); falls back to S3 (s3://oilprice-models/) when the
-   registry is not reachable.
+   registry is not reachable. Einmal pro Stunde (MODEL_CHECK_INTERVAL_SECONDS) wird
+   nachgesehen, ob es eine neuere Version gibt; dafür braucht es keinen Neustart.
 4. Response contains the prediction AND all features that led to it (8.4).
 
 GET /rhein
@@ -23,6 +24,11 @@ GET /rhein
     (local fallback data/rhein/rhein_snapshot.json). Gauges are the only Rhine
     data that is realtime; the cargo bulletins are lagged by 4-7 weeks.
 
+GET /models
+    Welche Version des Vorwärtsmodells läuft und welche die neueste in der Registry ist.
+    Der Wächter (k8s/pipeline-watch-cronjob.yaml) liest das und schlägt an, wenn lange
+    kein Modell mehr freigegeben wurde oder das neueste nicht geladen ist.
+
 Run:
     python src/inference/hw_app.py
 """
@@ -30,6 +36,10 @@ Run:
 import json
 import os
 import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
 
 import joblib
 import pandas as pd
@@ -79,6 +89,86 @@ _model_features = None
 _model_contract = None
 _forward_model_features = None
 _forward_model_contract = None
+
+# Das Training registriert höchstens einmal pro Nacht, stündlich nachsehen genügt.
+MODEL_CHECK_INTERVAL_SECONDS = float(os.environ.get("MODEL_CHECK_INTERVAL_SECONDS", "3600"))
+
+
+@dataclass
+class _RegistryStatus:
+    """Stand eines Modells: was geladen ist und was die Registry zuletzt meldete."""
+
+    loaded_version: int | None = None  # None: nichts geladen oder aus S3
+    latest_version: int | None = None
+    latest_created: str | None = None
+    checked_at: float | None = None  # time.monotonic() der letzten Abfrage
+    error: str | None = None
+
+    def check_due(self) -> bool:
+        return (
+            self.checked_at is None
+            or time.monotonic() - self.checked_at >= MODEL_CHECK_INTERVAL_SECONDS
+        )
+
+
+_registry = None
+_registry_status = {MODEL_NAME: _RegistryStatus(), FORWARD_MODEL_NAME: _RegistryStatus()}
+
+
+def _get_registry():
+    """Model Registry (einmal pro Prozess).
+
+    Bewusst nicht bei jeder Abfrage neu: login() schliesst zuerst die bestehende
+    Verbindung, an der auch die Feature Views hängen.
+    """
+    global _registry
+    if _registry is None:
+        _registry = login().get_model_registry()
+    return _registry
+
+
+def _newer_registry_model(name: str, file_name: str):
+    """(Modell, Merkmale, Vertrag) der neuesten Version, None wenn sie schon geladen ist.
+
+    Gibt auch None zurück, wenn die Registry kein Modell dieses Namens hat. Fehler gehen
+    an den Aufrufer: Er behält dann das geladene Modell oder nimmt S3.
+    """
+    global _registry
+    status = _registry_status[name]
+    status.checked_at = time.monotonic()
+    try:
+        # Nur die neueste Version holen (0.7 s). get_models() listet alle auf und brauchte
+        # am 22.12.2026 mit 75 Versionen 31 bis 34 s; gunicorn bricht nach 30 s ab.
+        latest = _get_registry().get_best_model(name, "version", "max")
+        if latest is None:
+            status.error = None
+            return None
+        status.latest_version = int(latest.version)
+        status.latest_created = _iso_time(latest.created)
+        if status.loaded_version == status.latest_version:
+            status.error = None
+            return None
+        with tempfile.TemporaryDirectory(prefix="hw_app_model_") as tmp:
+            folder = latest.download(local_path=tmp)
+            loaded = (
+                joblib.load(os.path.join(folder, file_name)),
+                read_model_features(folder),
+                read_model_contract(folder),
+            )
+        status.loaded_version = status.latest_version
+        status.error = None
+        return loaded
+    except Exception as e:
+        status.error = str(e)
+        _registry = None  # beim nächsten Mal neu anmelden
+        raise
+
+
+def _iso_time(created) -> str | None:
+    """Hopsworks meldet die Erstellungszeit in Millisekunden seit 1970 (UTC)."""
+    if created is None:
+        return None
+    return datetime.fromtimestamp(int(created) / 1000, tz=timezone.utc).isoformat()
 
 
 def _category_codes() -> dict:
@@ -212,29 +302,28 @@ def _read_s3_sidecar(s3, model_key: str):
 def _load_model():
     """Model from the Hopsworks Model Registry (latest version), S3 fallback."""
     global _model, _model_features, _model_contract
-    if _model is not None:
+    status = _registry_status[MODEL_NAME]
+    if _model is not None and not status.check_due():
         return _model
 
     # 1) Hopsworks Model Registry (latest version of the model)
     try:
-        project = login()
-        registry = project.get_model_registry()
-        models = registry.get_models(MODEL_NAME)
-        if models:
-            latest = max(models, key=lambda m: m.version)
-            folder = latest.download()
-            _model = joblib.load(os.path.join(folder, MODEL_FILE_NAME))
-            _model_features = read_model_features(folder)
-            _model_contract = read_model_contract(folder)
+        newer = _newer_registry_model(MODEL_NAME, MODEL_FILE_NAME)
+        if newer is not None:
+            _model, _model_features, _model_contract = newer
             print(
-                f"Model '{MODEL_NAME}' v{latest.version} loaded from the Hopsworks Model Registry"
+                f"Model '{MODEL_NAME}' v{status.loaded_version} loaded from the Hopsworks Model Registry"
                 + (f" ({len(_model_features)} features)" if _model_features else "")
                 + (f", target={_model_contract.target}" if _model_contract else "")
             )
             return _model
-        print(f"No model '{MODEL_NAME}' in the Model Registry, falling back to S3")
+        if _model is None:
+            print(f"No model '{MODEL_NAME}' in the Model Registry, falling back to S3")
     except Exception as e:
-        print(f"Hopsworks Model Registry not reachable ({e}), falling back to S3")
+        print(f"Hopsworks Model Registry not reachable ({e})"
+              + (", falling back to S3" if _model is None else ", keeping the loaded model"))
+    if _model is not None:
+        return _model
 
     # 2) S3 fallback (models from src/training_pipeline.py and the legacy app)
     import boto3
@@ -323,34 +412,33 @@ def _load_forward_model():
     the origin price) or the price level itself (pre-contract artifacts).
     """
     global _forward_model, _forward_model_features, _forward_model_contract
-    if _forward_model is not None:
+    status = _registry_status[FORWARD_MODEL_NAME]
+    if _forward_model is not None and not status.check_due():
         return _forward_model
 
     try:
-        project = login()
-        registry = project.get_model_registry()
-        models = registry.get_models(FORWARD_MODEL_NAME)
-        if models:
-            latest = max(models, key=lambda m: m.version)
-            folder = latest.download()
-            _forward_model = joblib.load(os.path.join(folder, FORWARD_MODEL_FILE_NAME))
-            _forward_model_features = read_model_features(folder)
-            _forward_model_contract = read_model_contract(folder)
+        newer = _newer_registry_model(FORWARD_MODEL_NAME, FORWARD_MODEL_FILE_NAME)
+        if newer is not None:
+            _forward_model, _forward_model_features, _forward_model_contract = newer
             target = (
                 _forward_model_contract.target
                 if _forward_model_contract is not None
                 else "unknown (artifact without contract sidecar)"
             )
             print(
-                f"Model '{FORWARD_MODEL_NAME}' v{latest.version} loaded "
+                f"Model '{FORWARD_MODEL_NAME}' v{status.loaded_version} loaded "
                 "from the Hopsworks Model Registry"
                 + (f" ({len(_forward_model_features)} features)" if _forward_model_features else "")
                 + f", target {target}"
             )
             return _forward_model
-        print(f"No model '{FORWARD_MODEL_NAME}' in the Model Registry, falling back to S3")
+        if _forward_model is None:
+            print(f"No model '{FORWARD_MODEL_NAME}' in the Model Registry, falling back to S3")
     except Exception as e:
-        print(f"Hopsworks Model Registry not reachable ({e}), falling back to S3")
+        print(f"Hopsworks Model Registry not reachable ({e})"
+              + (", falling back to S3" if _forward_model is None else ", keeping the loaded model"))
+    if _forward_model is not None:
+        return _forward_model
 
     import boto3
     from io import BytesIO
@@ -707,6 +795,26 @@ def rhein():
         return jsonify(_rhein_snapshot())
     except Exception as e:
         return jsonify({"error": str(e)}), 404
+
+
+@app.route("/models", methods=["GET"])
+def models():
+    """Geladene und neueste Version des Vorwärtsmodells, für den Wächter."""
+    status = _registry_status[FORWARD_MODEL_NAME]
+    try:
+        _load_forward_model()
+    except Exception as e:
+        status.error = status.error or str(e)
+    return jsonify(
+        {
+            FORWARD_MODEL_NAME: {
+                "loaded_version": status.loaded_version,
+                "latest_version": status.latest_version,
+                "latest_created": status.latest_created,
+                "error": status.error,
+            }
+        }
+    )
 
 
 @app.route("/health", methods=["GET"])

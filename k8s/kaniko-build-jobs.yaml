@@ -5,9 +5,10 @@
 #   1. init container clones the repo (depth 1) from GitHub into an emptyDir
 #   2. kaniko executor builds one Dockerfile and pushes the image to GHCR
 #
-# Push auth: the existing ghcr dockerconfigjson secret is mounted at
-# /kaniko/.docker/config.json (kaniko's default location).
-# Git clone auth: secret "git-credentials" (key: url, full clone URL incl. token)
+# Push: eigenes Secret "ghcr-push" (write:packages, nur für diese Jobs), eingehängt unter
+# /kaniko/.docker/config.json. Das Pull-Secret der Anwendung darf nur lesen. Anlegen und
+# erneuern: scripts/set-ghcr-push-token.sh im Repo flux.
+# Klonen: ohne Anmeldung, das Repo ist öffentlich.
 #
 #   kubectl apply -f k8s/kaniko-build-jobs.yaml
 #   kubectl -n oilprice get jobs -l purpose=kaniko-build -w
@@ -33,18 +34,10 @@ spec:
         purpose: kaniko-build
     spec:
       restartPolicy: Never
-      imagePullSecrets:
-      - name: ghcr-credentials-e8207fde-aef2-4adb-81c6-5e3e678d44b6
       initContainers:
       - name: clone
         image: alpine/git:2.49.1
-        command: ["git", "clone", "--depth=1", "$(CLONE_URL)", "/workspace"]
-        env:
-        - name: CLONE_URL
-          valueFrom:
-            secretKeyRef:
-              name: git-credentials
-              key: url
+        command: ["git", "clone", "--depth=1", "https://github.com/GreenEagleCloud/oilprice.git", "/workspace"]
         volumeMounts:
         - name: workspace
           mountPath: /workspace
@@ -72,7 +65,7 @@ spec:
         emptyDir: {}
       - name: dockerconfig
         secret:
-          secretName: ghcr-credentials-e8207fde-aef2-4adb-81c6-5e3e678d44b6
+          secretName: ghcr-push
           items:
           - key: .dockerconfigjson
             path: config.json
@@ -96,18 +89,10 @@ spec:
         purpose: kaniko-build
     spec:
       restartPolicy: Never
-      imagePullSecrets:
-      - name: ghcr-credentials-e8207fde-aef2-4adb-81c6-5e3e678d44b6
       initContainers:
       - name: clone
         image: alpine/git:2.49.1
-        command: ["git", "clone", "--depth=1", "$(CLONE_URL)", "/workspace"]
-        env:
-        - name: CLONE_URL
-          valueFrom:
-            secretKeyRef:
-              name: git-credentials
-              key: url
+        command: ["git", "clone", "--depth=1", "https://github.com/GreenEagleCloud/oilprice.git", "/workspace"]
         volumeMounts:
         - name: workspace
           mountPath: /workspace
@@ -117,7 +102,7 @@ spec:
         args:
         - --context=dir:///workspace
         - --dockerfile=Dockerfile.inference
-        - --destination=ghcr.io/greeneaglecloud/oilprice-inference:1.12
+        - --destination=ghcr.io/greeneaglecloud/oilprice-inference:1.13
         - --verbosity=info
         resources:
           requests:
@@ -135,7 +120,7 @@ spec:
         emptyDir: {}
       - name: dockerconfig
         secret:
-          secretName: ghcr-credentials-e8207fde-aef2-4adb-81c6-5e3e678d44b6
+          secretName: ghcr-push
           items:
           - key: .dockerconfigjson
             path: config.json
@@ -159,18 +144,10 @@ spec:
         purpose: kaniko-build
     spec:
       restartPolicy: Never
-      imagePullSecrets:
-      - name: ghcr-credentials-e8207fde-aef2-4adb-81c6-5e3e678d44b6
       initContainers:
       - name: clone
         image: alpine/git:2.49.1
-        command: ["git", "clone", "--depth=1", "$(CLONE_URL)", "/workspace"]
-        env:
-        - name: CLONE_URL
-          valueFrom:
-            secretKeyRef:
-              name: git-credentials
-              key: url
+        command: ["git", "clone", "--depth=1", "https://github.com/GreenEagleCloud/oilprice.git", "/workspace"]
         volumeMounts:
         - name: workspace
           mountPath: /workspace
@@ -180,7 +157,7 @@ spec:
         args:
         - --context=dir:///workspace
         - --dockerfile=Dockerfile.pipelines
-        - --destination=ghcr.io/greeneaglecloud/oilprice-pipelines:2.8
+        - --destination=ghcr.io/greeneaglecloud/oilprice-pipelines:2.9
         - --verbosity=info
         resources:
           requests:
@@ -198,7 +175,7 @@ spec:
         emptyDir: {}
       - name: dockerconfig
         secret:
-          secretName: ghcr-credentials-e8207fde-aef2-4adb-81c6-5e3e678d44b6
+          secretName: ghcr-push
           items:
           - key: .dockerconfigjson
             path: config.json

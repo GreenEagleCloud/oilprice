@@ -25,13 +25,14 @@ spec:
           - name: ghcr-credentials-e8207fde-aef2-4adb-81c6-5e3e678d44b6
           containers:
           - name: training-pipeline
-            image: ghcr.io/greeneaglecloud/oilprice-pipelines:2.8
+            image: ghcr.io/greeneaglecloud/oilprice-pipelines:2.9
             imagePullPolicy: Always
-            # Exit code 2 means "promotion gate blocked the artifact", which is a
-            # policy outcome, not a crash: the forward model must still train and
-            # the CronJob must not report a failure. Any other non-zero code is a
-            # real error and must surface as a failed Job.
-            command: ["sh", "-c", "python src/hw_training_pipeline.py; weekly=$?; python src/hw_forward_training_pipeline.py; forward=$?; echo \"weekly_exit=$weekly forward_exit=$forward\"; if [ $weekly -ne 0 ] && [ $weekly -ne 2 ]; then exit 1; fi; if [ $forward -ne 0 ] && [ $forward -ne 2 ]; then exit 1; fi; exit 0"]
+            # Exit-Code 2 heisst "Gate hat das Modell blockiert". Das ist ein Entscheid
+            # und kein Absturz, der Job gilt darum als erfolgreich; dass lange nichts
+            # freigegeben wurde, meldet pipeline-watch. Jeder andere Code ist ein Fehler.
+            # Das Wochenmodell (hw_training_pipeline.py) läuft nur noch von Hand: Es war
+            # nie besser als "nächste Woche ist heutiger Preis".
+            command: ["sh", "-c", "python src/hw_forward_training_pipeline.py; forward=$?; echo \"forward_exit=$forward\"; if [ $forward -eq 2 ]; then exit 0; fi; exit $forward"]
             resources:
               requests:
                 cpu: "500m"
