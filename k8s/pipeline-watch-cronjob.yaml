@@ -8,13 +8,17 @@
 # last good raw file, and the frontend served prices weeks out of date -
 # nothing anywhere said so.
 #
-# This CronJob checks two things and exits non-zero when either one fails:
+# This CronJob checks three things and exits non-zero when any of them fails:
 #   1. .status.lastSuccessfulTime of the pipeline CronJobs is within
 #      WATCH_MAX_AGE_HOURS.
 #   2. the newest date the frontend actually serves (/api/history) is within
 #      WATCH_DATA_MAX_AGE_HOURS. A chain can succeed every night and still
 #      bring nothing new - that is what happened on 2026-10-29, when every Job
 #      was green while the current day was missing.
+#   3. das neueste freigegebene Vorwärtsmodell ist höchstens
+#      WATCH_MODEL_MAX_AGE_HOURS alt und wird auch ausgeliefert (/models). Ein
+#      blockiertes Gate ist kein Job-Fehler (Exit 2); ab dem 17.12.2026 wurde
+#      darum tagelang kein Modell mehr freigegeben, ohne dass es auffiel.
 # The failed Job is the alert: it stays visible in `kubectl get jobs -n
 # oilprice`, in the CronJob status and in the cluster event stream that Flux
 # reports on.
@@ -82,7 +86,7 @@ data:
         name.strip()
         for name in os.environ.get(
             "WATCH_CRONJOBS",
-            "collect-daily-prices,collect-rhein,feature-pipeline",
+            "collect-daily-prices,collect-rhein,feature-pipeline,training-pipeline",
         ).split(",")
         if name.strip()
     ]
@@ -93,6 +97,10 @@ data:
         "WATCH_DATA_URL", "http://frontend-service.oilprice.svc:5000/api/history"
     )
     DATA_MAX_AGE_HOURS = float(os.environ.get("WATCH_DATA_MAX_AGE_HOURS", "36"))
+    MODELS_URL = os.environ.get(
+        "WATCH_MODELS_URL", "http://inference-service.oilprice.svc:5000/models"
+    )
+    MODEL_MAX_AGE_HOURS = float(os.environ.get("WATCH_MODEL_MAX_AGE_HOURS", "72"))
 
 
     def api_get(path):
@@ -125,6 +133,36 @@ data:
         if not dates:
             return None
         return str(dates[-1])
+
+
+    def model_problems(now):
+        """Wird das neueste Modell ausgeliefert, und wie lange ist die letzte Freigabe her?"""
+        try:
+            # Der erste Aufruf nach einem Neustart lädt das Modell, das dauert.
+            with urllib.request.urlopen(MODELS_URL, timeout=90) as response:
+                models = json.loads(response.read().decode())
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            print(f"WARNUNG: {MODELS_URL} nicht lesbar ({exc}) - Modelle nicht geprüft")
+            return []
+        problems = []
+        for name, info in models.items():
+            loaded, latest = info.get("loaded_version"), info.get("latest_version")
+            created = info.get("latest_created")
+            if loaded is None or loaded != latest:
+                problems.append(
+                    f"{name}: geladen ist v{loaded}, neueste ist v{latest} "
+                    f"(Fehler: {info.get('error')})"
+                )
+            if created is None:
+                continue
+            age_hours = (now - parse(created)).total_seconds() / 3600
+            print(f"{name}: v{latest} freigegeben am {created} (vor {age_hours:.1f}h)")
+            if age_hours > MODEL_MAX_AGE_HOURS:
+                problems.append(
+                    f"{name}: seit {age_hours:.1f}h kein Modell freigegeben, erlaubt sind "
+                    f"{MODEL_MAX_AGE_HOURS}h - Grund steht im Log von training-pipeline"
+                )
+        return problems
 
 
     def main():
@@ -167,6 +205,7 @@ data:
                     f"data: newest served date {newest} is {age_hours:.1f}h old, "
                     f"exceeds {DATA_MAX_AGE_HOURS}h"
                 )
+        stale.extend(model_problems(now))
 
         if stale:
             print("STALE PIPELINE:")
@@ -241,11 +280,15 @@ spec:
             - name: WATCH_MAX_AGE_HOURS
               value: "26"
             - name: WATCH_CRONJOBS
-              value: "collect-daily-prices,collect-rhein,feature-pipeline"
+              value: "collect-daily-prices,collect-rhein,feature-pipeline,training-pipeline"
             # 36h at 15:30 UTC: the current day (0h old) and yesterday (24h)
             # pass, a day that stopped advancing (48h) always fails.
             - name: WATCH_DATA_MAX_AGE_HOURS
               value: "36"
+            # 72h um 15:30 UTC: Eine oder zwei Nächte ohne Freigabe sind normal,
+            # ab der dritten in Folge schlägt der Wächter an.
+            - name: WATCH_MODEL_MAX_AGE_HOURS
+              value: "72"
             volumeMounts:
             - name: script
               mountPath: /app/pipeline_watch.py
